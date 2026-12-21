@@ -631,18 +631,9 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
 #define VL_ASSIGN_ISW(obits, od, svar) \
     { (od) = ((svar).read().get_word(0)) & VL_MASK_I(obits); }
 #define VL_ASSIGN_QSW(obits, od, svar) \
-    { \
-        const auto& _bv = (svar).read(); \
-        (od) = ((static_cast<QData>(_bv.get_word(1))) << VL_IDATASIZE | _bv.get_word(0)) \
-               & VL_MASK_Q(obits); \
-    }
+    { (od) = _vl_assign_qsw((obits), (svar)); }
 #define VL_ASSIGN_WSW(obits, owp, svar) \
-    { \
-        const int words = VL_WORDS_I(obits); \
-        const auto& _bv = (svar).read(); \
-        for (int i = 0; i < words; ++i) (owp)[i] = _bv.get_word(i); \
-        (owp)[words - 1] &= VL_MASK_E(obits); \
-    }
+    { _vl_assign_wsw((obits), (owp), (svar)); }
 
 #define VL_ASSIGN_ISU(obits, vvar, svar) \
     { (vvar) = VL_CLEAN_II((obits), (obits), (svar).read().to_uint()); }
@@ -653,23 +644,7 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
 #define VL_ASSIGN_QSB(obits, vvar, svar) \
     { (vvar) = VL_CLEAN_QQ((obits), (obits), (svar).read().to_uint64()); }
 #define VL_ASSIGN_WSB(obits, owp, svar) \
-    { \
-        const int words = VL_WORDS_I(obits); \
-        const sc_dt::sc_biguint<(obits)>& _butemp = (svar).read(); \
-        const uint32_t* chunkp = _butemp.get_raw(); \
-        int32_t lsb = 0; \
-        while (lsb < (obits) - BITS_PER_DIGIT) { \
-            const uint32_t data = *chunkp; \
-            ++chunkp; \
-            _vl_insert_WI(owp, data, lsb + BITS_PER_DIGIT - 1, lsb); \
-            lsb += BITS_PER_DIGIT; \
-        } \
-        if (lsb < (obits)) { \
-            const uint32_t msb_data = *chunkp; \
-            _vl_insert_WI(owp, msb_data, (obits) - 1, lsb); \
-        } \
-        (owp)[words - 1] &= VL_MASK_E(obits); \
-    }
+    { _vl_assign_wsb<sc_dt::sc_biguint<(obits)>, (obits)>((owp), (svar), BITS_PER_DIGIT); }
 
 // Copying verilog format from systemc integers, doubles, and bit vectors.
 // Set a SystemC variable
@@ -682,24 +657,11 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
     { (svar).write(vvar); }
 
 #define VL_ASSIGN_SWI(obits, svar, rd) \
-    { \
-        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
-        _bvtemp.set_word(0, (rd)); \
-        (svar).write(_bvtemp); \
-    }
+    { _vl_assign_swi<VlScScratch<sc_dt::sc_bv<(obits)>>>((svar), (rd)); }
 #define VL_ASSIGN_SWQ(obits, svar, rd) \
-    { \
-        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
-        _bvtemp.set_word(0, static_cast<IData>(rd)); \
-        _bvtemp.set_word(1, static_cast<IData>((rd) >> VL_IDATASIZE)); \
-        (svar).write(_bvtemp); \
-    }
+    { _vl_assign_swq<VlScScratch<sc_dt::sc_bv<(obits)>>>((svar), (rd)); }
 #define VL_ASSIGN_SWW(obits, svar, rwp) \
-    { \
-        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
-        for (int i = 0; i < VL_WORDS_I(obits); ++i) _bvtemp.set_word(i, (rwp)[i]); \
-        (svar).write(_bvtemp); \
-    }
+    { _vl_assign_sww<VlScScratch<sc_dt::sc_bv<(obits)>>, (obits)>((svar), (rwp)); }
 
 #define VL_ASSIGN_SUI(obits, svar, rd) \
     { (svar).write(rd); }
@@ -711,23 +673,8 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
     { (svar).write(rd); }
 #define VL_ASSIGN_SBW(obits, svar, rwp) \
     { \
-        sc_dt::sc_biguint<(obits)>& _butemp = _vl_sc_biguint_temp<(obits)>(); \
-        int32_t lsb = 0; \
-        uint32_t* chunkp = _butemp.get_raw(); \
-        while (lsb + BITS_PER_DIGIT < (obits)) { \
-            static_assert(std::is_same<IData, EData>::value, "IData and EData mismatch"); \
-            const uint32_t data \
-                = VL_SEL_IWII(lsb + BITS_PER_DIGIT + 1, rwp, lsb, BITS_PER_DIGIT); \
-            *chunkp = data & VL_MASK_E(BITS_PER_DIGIT); \
-            ++chunkp; \
-            lsb += BITS_PER_DIGIT; \
-        } \
-        if (lsb < (obits)) { \
-            const uint32_t msb_data = VL_SEL_IWII((obits) + 1, rwp, lsb, (obits) - lsb); \
-            *chunkp = msb_data & VL_MASK_E((obits) - lsb); \
-        } \
-        _butemp.set(0, rwp[0] & 1); /* force update the sign */ \
-        (svar).write(_butemp); \
+        _vl_assign_sbw<VlScScratch<sc_dt::sc_biguint<(obits)>>, (obits)>( \
+            (svar), (rwp), BITS_PER_DIGIT); \
     }
 
 //===================================================================
@@ -3894,6 +3841,116 @@ inline IData VL_VALUEPLUSARGS_INQ(int rbits, const std::string& ld, double& rdr)
 extern IData VL_VALUEPLUSARGS_INN(int, const std::string& ld, std::string& rdr) VL_MT_SAFE;
 
 uint64_t VL_MURMUR64_HASH(const char* key) VL_PURE;
+
+// Per-thread reentrancy-safe scratch buffer lease for SystemC wide output
+// writes, avoiding per-call heap allocation/deallocation inside sc_bv and
+// sc_biguint constructors on the non-reentrant fast path.
+template <typename T_Val>
+class VlScScratch final {
+    struct Slot final {
+        T_Val m_val;  // Reusable per-thread buffer
+        bool m_inUse = false;  // True while leased on the current thread
+    };
+    Slot* m_slotp = nullptr;  // Non-null when borrowing the TLS slot
+    std::unique_ptr<T_Val> m_fallbackp;  // Heap fallback for same-thread reentrant writes
+
+public:
+    VlScScratch() VL_MT_SAFE {
+        static thread_local Slot t_slot;
+        if (VL_LIKELY(!t_slot.m_inUse)) {
+            t_slot.m_inUse = true;
+            m_slotp = &t_slot;
+        } else {
+            m_fallbackp.reset(new T_Val{});
+        }
+    }
+    ~VlScScratch() VL_MT_SAFE {
+        if (VL_LIKELY(m_slotp != nullptr)) m_slotp->m_inUse = false;
+    }
+    VL_UNCOPYABLE(VlScScratch);
+    T_Val& get() VL_MT_SAFE { return m_slotp ? m_slotp->m_val : *m_fallbackp; }
+};
+
+template <typename T_Svar>
+inline QData _vl_assign_qsw(int obits, T_Svar&& svar) VL_MT_SAFE {
+    const auto& bv = svar.read();
+    return ((static_cast<QData>(bv.get_word(1))) << VL_IDATASIZE | bv.get_word(0))
+           & VL_MASK_Q(obits);
+}
+
+template <typename T_Owp, typename T_Svar>
+inline void _vl_assign_wsw(int obits, T_Owp&& owp, T_Svar&& svar) VL_MT_SAFE {
+    const int words = VL_WORDS_I(obits);
+    const auto& bv = svar.read();
+    for (int i = 0; i < words; ++i) owp[i] = bv.get_word(i);
+    owp[words - 1] &= VL_MASK_E(obits);
+}
+
+template <typename T_BigUInt, int T_Bits, typename T_Svar>
+inline void _vl_assign_wsb(WDataOutP owp, T_Svar&& svar, int bitsPerDigit) VL_MT_SAFE {
+    const int words = VL_WORDS_I(T_Bits);
+    VL_ZERO_W(T_Bits, owp);
+    const T_BigUInt& butemp = svar.read();
+    const uint32_t* chunkp = butemp.get_raw();
+    int32_t lsb = 0;
+    while (lsb < T_Bits - bitsPerDigit) {
+        const uint32_t data = *chunkp;
+        ++chunkp;
+        _vl_insert_WI(owp, data, lsb + bitsPerDigit - 1, lsb);
+        lsb += bitsPerDigit;
+    }
+    if (lsb < T_Bits) {
+        const uint32_t msb_data = *chunkp;
+        _vl_insert_WI(owp, msb_data, T_Bits - 1, lsb);
+    }
+    owp[words - 1] &= VL_MASK_E(T_Bits);
+}
+
+template <typename T_Scratch, typename T_Svar>
+inline void _vl_assign_swi(T_Svar&& svar, IData rd) VL_MT_SAFE {
+    T_Scratch scratch;
+    auto& bvtemp = scratch.get();
+    bvtemp.set_word(0, rd);
+    svar.write(bvtemp);
+}
+
+template <typename T_Scratch, typename T_Svar>
+inline void _vl_assign_swq(T_Svar&& svar, QData rd) VL_MT_SAFE {
+    T_Scratch scratch;
+    auto& bvtemp = scratch.get();
+    bvtemp.set_word(0, static_cast<IData>(rd));
+    bvtemp.set_word(1, static_cast<IData>(rd >> VL_IDATASIZE));
+    svar.write(bvtemp);
+}
+
+template <typename T_Scratch, int T_Bits, typename T_Svar, typename T_Rwp>
+inline void _vl_assign_sww(T_Svar&& svar, const T_Rwp& rwp) VL_MT_SAFE {
+    T_Scratch scratch;
+    auto& bvtemp = scratch.get();
+    for (int i = 0; i < VL_WORDS_I(T_Bits); ++i) bvtemp.set_word(i, rwp[i]);
+    svar.write(bvtemp);
+}
+
+template <typename T_Scratch, int T_Bits, typename T_Svar>
+inline void _vl_assign_sbw(T_Svar&& svar, WDataInP rwp, int bitsPerDigit) VL_MT_SAFE {
+    T_Scratch scratch;
+    auto& butemp = scratch.get();
+    int32_t lsb = 0;
+    uint32_t* chunkp = butemp.get_raw();
+    while (lsb + bitsPerDigit < T_Bits) {
+        static_assert(std::is_same<IData, EData>::value, "IData and EData mismatch");
+        const uint32_t data = VL_SEL_IWII(lsb + bitsPerDigit + 1, rwp, lsb, bitsPerDigit);
+        *chunkp = data & VL_MASK_E(bitsPerDigit);
+        ++chunkp;
+        lsb += bitsPerDigit;
+    }
+    if (lsb < T_Bits) {
+        const uint32_t msb_data = VL_SEL_IWII(T_Bits + 1, rwp, lsb, T_Bits - lsb);
+        *chunkp = msb_data & VL_MASK_E(T_Bits - lsb);
+    }
+    butemp.set(0, rwp[0] & 1);  // force update the sign
+    svar.write(butemp);
+}
 
 //======================================================================
 

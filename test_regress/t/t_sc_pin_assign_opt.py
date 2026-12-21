@@ -4,16 +4,15 @@
 # This program is free software; you can redistribute it and/or modify it
 # under the terms of either the GNU Lesser General Public License Version 3
 # or the Perl Artistic License Version 2.0.
-# SPDX-FileCopyrightText: 2026 Andy Tomlin
+# SPDX-FileCopyrightText: 2026 Wilson Snyder
 # SPDX-License-Identifier: LGPL-3.0-only OR Artistic-2.0
 
 import vltest_bootstrap
 
 test.scenarios('vlt')
 
-test.compile(make_top_shell=False,
-             make_main=False,
-             verilator_flags2=["--exe", test.pli_filename, "--sc", "--pins-bv", "1"])
+test.compile(verilator_flags2=["--exe", "t/t_sc_pin_assign_opt.cpp", "--sc", "--pins-bv", "1"],
+             make_main=False)
 
 test.execute()
 
