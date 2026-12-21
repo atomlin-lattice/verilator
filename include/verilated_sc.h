@@ -47,6 +47,19 @@ public:
     //   sc_digit* m_data; // data array
 };
 
+// Per-thread reusable scratch buffers for SystemC wide output writes, avoiding
+// per-call heap allocation/deallocation inside sc_bv/sc_biguint constructors.
+template <int T_Bits>
+inline sc_dt::sc_bv<T_Bits>& _vl_sc_bv_temp() VL_MT_SAFE {
+    static thread_local sc_dt::sc_bv<T_Bits> t_bv;
+    return t_bv;
+}
+template <int T_Bits>
+inline sc_dt::sc_biguint<T_Bits>& _vl_sc_biguint_temp() VL_MT_SAFE {
+    static thread_local sc_dt::sc_biguint<T_Bits> t_bu;
+    return t_bu;
+}
+
 //=========================================================================
 
 #endif  // Guard

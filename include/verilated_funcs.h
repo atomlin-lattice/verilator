@@ -632,14 +632,15 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
     { (od) = ((svar).read().get_word(0)) & VL_MASK_I(obits); }
 #define VL_ASSIGN_QSW(obits, od, svar) \
     { \
-        (od) = ((static_cast<QData>((svar).read().get_word(1))) << VL_IDATASIZE \
-                | (svar).read().get_word(0)) \
+        const auto& _bv = (svar).read(); \
+        (od) = ((static_cast<QData>(_bv.get_word(1))) << VL_IDATASIZE | _bv.get_word(0)) \
                & VL_MASK_Q(obits); \
     }
 #define VL_ASSIGN_WSW(obits, owp, svar) \
     { \
         const int words = VL_WORDS_I(obits); \
-        for (int i = 0; i < words; ++i) (owp)[i] = (svar).read().get_word(i); \
+        const auto& _bv = (svar).read(); \
+        for (int i = 0; i < words; ++i) (owp)[i] = _bv.get_word(i); \
         (owp)[words - 1] &= VL_MASK_E(obits); \
     }
 
@@ -654,8 +655,8 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
 #define VL_ASSIGN_WSB(obits, owp, svar) \
     { \
         const int words = VL_WORDS_I(obits); \
-        sc_dt::sc_biguint<(obits)> _butemp = (svar).read(); \
-        uint32_t* chunkp = _butemp.get_raw(); \
+        const sc_dt::sc_biguint<(obits)>& _butemp = (svar).read(); \
+        const uint32_t* chunkp = _butemp.get_raw(); \
         int32_t lsb = 0; \
         while (lsb < (obits) - BITS_PER_DIGIT) { \
             const uint32_t data = *chunkp; \
@@ -682,20 +683,20 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
 
 #define VL_ASSIGN_SWI(obits, svar, rd) \
     { \
-        sc_dt::sc_bv<(obits)> _bvtemp; \
+        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
         _bvtemp.set_word(0, (rd)); \
         (svar).write(_bvtemp); \
     }
 #define VL_ASSIGN_SWQ(obits, svar, rd) \
     { \
-        sc_dt::sc_bv<(obits)> _bvtemp; \
+        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
         _bvtemp.set_word(0, static_cast<IData>(rd)); \
         _bvtemp.set_word(1, static_cast<IData>((rd) >> VL_IDATASIZE)); \
         (svar).write(_bvtemp); \
     }
 #define VL_ASSIGN_SWW(obits, svar, rwp) \
     { \
-        sc_dt::sc_bv<(obits)> _bvtemp; \
+        sc_dt::sc_bv<(obits)>& _bvtemp = _vl_sc_bv_temp<(obits)>(); \
         for (int i = 0; i < VL_WORDS_I(obits); ++i) _bvtemp.set_word(i, (rwp)[i]); \
         (svar).write(_bvtemp); \
     }
@@ -710,7 +711,7 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
     { (svar).write(rd); }
 #define VL_ASSIGN_SBW(obits, svar, rwp) \
     { \
-        sc_dt::sc_biguint<(obits)> _butemp; \
+        sc_dt::sc_biguint<(obits)>& _butemp = _vl_sc_biguint_temp<(obits)>(); \
         int32_t lsb = 0; \
         uint32_t* chunkp = _butemp.get_raw(); \
         while (lsb + BITS_PER_DIGIT < (obits)) { \
