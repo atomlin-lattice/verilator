@@ -644,7 +644,7 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
 #define VL_ASSIGN_QSB(obits, vvar, svar) \
     { (vvar) = VL_CLEAN_QQ((obits), (obits), (svar).read().to_uint64()); }
 #define VL_ASSIGN_WSB(obits, owp, svar) \
-    { _vl_assign_wsb<sc_dt::sc_biguint<(obits)>, (obits)>((owp), (svar), BITS_PER_DIGIT); }
+    { _vl_assign_wsb<sc_dt::sc_biguint<(obits)>, (obits), BITS_PER_DIGIT>((owp), (svar)); }
 
 // Copying verilog format from systemc integers, doubles, and bit vectors.
 // Set a SystemC variable
@@ -673,8 +673,8 @@ inline void VL_ASSIGNBIT_WO(int bit, WDataOutP owp) VL_MT_SAFE {
     { (svar).write(rd); }
 #define VL_ASSIGN_SBW(obits, svar, rwp) \
     { \
-        _vl_assign_sbw<VlScScratch<sc_dt::sc_biguint<(obits)>>, (obits)>( \
-            (svar), (rwp), BITS_PER_DIGIT); \
+        _vl_assign_sbw<VlScScratch<sc_dt::sc_biguint<(obits)>>, (obits), BITS_PER_DIGIT>((svar), \
+                                                                                         (rwp)); \
     }
 
 //===================================================================
@@ -3844,7 +3844,10 @@ uint64_t VL_MURMUR64_HASH(const char* key) VL_PURE;
 
 // Per-thread reentrancy-safe scratch buffer lease for SystemC wide output
 // writes, avoiding per-call heap allocation/deallocation inside sc_bv and
-// sc_biguint constructors on the non-reentrant fast path.
+// sc_biguint constructors on the non-reentrant fast path. The heap fallback
+// is taken only when the slot is already leased on this thread, i.e. a user
+// channel write() re-enters an assign of the same type, or a same-thread
+// coroutine switch happens inside write().
 template <typename T_Val>
 class VlScScratch final {
     struct Slot final {
@@ -3871,9 +3874,11 @@ public:
     T_Val& get() VL_MT_SAFE { return m_slotp ? m_slotp->m_val : *m_fallbackp; }
 };
 
+// SystemC pin assignment helpers. VL_MT_SAFE as any scratch is per-thread;
+// thread safety of the channel read()/write() is the caller's (SystemC's).
 template <typename T_Svar>
 inline QData _vl_assign_qsw(int obits, T_Svar&& svar) VL_MT_SAFE {
-    const auto& bv = svar.read();
+    const auto& bv = std::forward<T_Svar>(svar).read();
     return ((static_cast<QData>(bv.get_word(1))) << VL_IDATASIZE | bv.get_word(0))
            & VL_MASK_Q(obits);
 }
@@ -3881,23 +3886,23 @@ inline QData _vl_assign_qsw(int obits, T_Svar&& svar) VL_MT_SAFE {
 template <typename T_Owp, typename T_Svar>
 inline void _vl_assign_wsw(int obits, T_Owp&& owp, T_Svar&& svar) VL_MT_SAFE {
     const int words = VL_WORDS_I(obits);
-    const auto& bv = svar.read();
+    const auto& bv = std::forward<T_Svar>(svar).read();
     for (int i = 0; i < words; ++i) owp[i] = bv.get_word(i);
     owp[words - 1] &= VL_MASK_E(obits);
 }
 
-template <typename T_BigUInt, int T_Bits, typename T_Svar>
-inline void _vl_assign_wsb(WDataOutP owp, T_Svar&& svar, int bitsPerDigit) VL_MT_SAFE {
+template <typename T_BigUInt, int T_Bits, int T_BitsPerDigit, typename T_Svar>
+inline void _vl_assign_wsb(WDataOutP owp, T_Svar&& svar) VL_MT_SAFE {
     const int words = VL_WORDS_I(T_Bits);
-    VL_ZERO_W(T_Bits, owp);
-    const T_BigUInt& butemp = svar.read();
+    const T_BigUInt& butemp = std::forward<T_Svar>(svar).read();
     const uint32_t* chunkp = butemp.get_raw();
+    VL_ZERO_W(T_Bits, owp);  // _vl_insert_WI does read-modify-write; owp may be uninitialized
     int32_t lsb = 0;
-    while (lsb < T_Bits - bitsPerDigit) {
+    while (lsb < T_Bits - T_BitsPerDigit) {
         const uint32_t data = *chunkp;
         ++chunkp;
-        _vl_insert_WI(owp, data, lsb + bitsPerDigit - 1, lsb);
-        lsb += bitsPerDigit;
+        _vl_insert_WI(owp, data, lsb + T_BitsPerDigit - 1, lsb);
+        lsb += T_BitsPerDigit;
     }
     if (lsb < T_Bits) {
         const uint32_t msb_data = *chunkp;
@@ -3911,7 +3916,7 @@ inline void _vl_assign_swi(T_Svar&& svar, IData rd) VL_MT_SAFE {
     T_Scratch scratch;
     auto& bvtemp = scratch.get();
     bvtemp.set_word(0, rd);
-    svar.write(bvtemp);
+    std::forward<T_Svar>(svar).write(bvtemp);
 }
 
 template <typename T_Scratch, typename T_Svar>
@@ -3920,7 +3925,7 @@ inline void _vl_assign_swq(T_Svar&& svar, QData rd) VL_MT_SAFE {
     auto& bvtemp = scratch.get();
     bvtemp.set_word(0, static_cast<IData>(rd));
     bvtemp.set_word(1, static_cast<IData>(rd >> VL_IDATASIZE));
-    svar.write(bvtemp);
+    std::forward<T_Svar>(svar).write(bvtemp);
 }
 
 template <typename T_Scratch, int T_Bits, typename T_Svar, typename T_Rwp>
@@ -3928,28 +3933,28 @@ inline void _vl_assign_sww(T_Svar&& svar, const T_Rwp& rwp) VL_MT_SAFE {
     T_Scratch scratch;
     auto& bvtemp = scratch.get();
     for (int i = 0; i < VL_WORDS_I(T_Bits); ++i) bvtemp.set_word(i, rwp[i]);
-    svar.write(bvtemp);
+    std::forward<T_Svar>(svar).write(bvtemp);
 }
 
-template <typename T_Scratch, int T_Bits, typename T_Svar>
-inline void _vl_assign_sbw(T_Svar&& svar, WDataInP rwp, int bitsPerDigit) VL_MT_SAFE {
+template <typename T_Scratch, int T_Bits, int T_BitsPerDigit, typename T_Svar>
+inline void _vl_assign_sbw(T_Svar&& svar, WDataInP rwp) VL_MT_SAFE {
     T_Scratch scratch;
     auto& butemp = scratch.get();
     int32_t lsb = 0;
     uint32_t* chunkp = butemp.get_raw();
-    while (lsb + bitsPerDigit < T_Bits) {
+    while (lsb + T_BitsPerDigit < T_Bits) {
         static_assert(std::is_same<IData, EData>::value, "IData and EData mismatch");
-        const uint32_t data = VL_SEL_IWII(lsb + bitsPerDigit + 1, rwp, lsb, bitsPerDigit);
-        *chunkp = data & VL_MASK_E(bitsPerDigit);
+        const uint32_t data = VL_SEL_IWII(lsb + T_BitsPerDigit + 1, rwp, lsb, T_BitsPerDigit);
+        *chunkp = data & VL_MASK_E(T_BitsPerDigit);
         ++chunkp;
-        lsb += bitsPerDigit;
+        lsb += T_BitsPerDigit;
     }
     if (lsb < T_Bits) {
         const uint32_t msb_data = VL_SEL_IWII(T_Bits + 1, rwp, lsb, T_Bits - lsb);
         *chunkp = msb_data & VL_MASK_E(T_Bits - lsb);
     }
     butemp.set(0, rwp[0] & 1);  // force update the sign
-    svar.write(butemp);
+    std::forward<T_Svar>(svar).write(butemp);
 }
 
 //======================================================================

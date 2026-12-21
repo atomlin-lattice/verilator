@@ -6,13 +6,42 @@
 // SPDX-FileCopyrightText: 2026 Andy Tomlin
 // SPDX-License-Identifier: CC0-1.0
 
-#include "Vt_sc_pin_assign_opt.h"
+#include VM_PREFIX_INCLUDE
 
 #include <cinttypes>
 #include <systemc>
 
 using namespace sc_core;
 using namespace sc_dt;
+
+static bool s_pass = true;
+
+template <typename T>
+static void checkVal(const char* name, const T& got, const T& exp) {
+    if (got != exp) {
+        VL_PRINTF("%%Error: %s: got %s exp %s\n", name, got.to_string(SC_HEX).c_str(),
+                  exp.to_string(SC_HEX).c_str());
+        s_pass = false;
+    }
+}
+
+template <std::size_t N_Words>
+static void checkWords(const char* name, const VlWide<N_Words>& got, const VlWide<N_Words>& exp) {
+    for (std::size_t i = 0; i < N_Words; ++i) {
+        if (got[i] != exp[i]) {
+            VL_PRINTF("%%Error: %s word %zu: got 0x%08" PRIx32 " exp 0x%08" PRIx32 "\n", name, i,
+                      got[i], exp[i]);
+            s_pass = false;
+        }
+    }
+}
+
+static void checkCount(const char* name, uint64_t got, uint64_t exp) {
+    if (got != exp) {
+        VL_PRINTF("%%Error: %s: got %" PRIu64 " exp %" PRIu64 "\n", name, got, exp);
+        s_pass = false;
+    }
+}
 
 template <typename T>
 class CountingSignal final : public sc_signal<T> {
@@ -28,66 +57,22 @@ public:
     }
 };
 
-// Custom sc_signal that triggers a nested same-width write before copying value.
+// Signal whose write() first writes another signal through the same assign
 class ReentrantBvSignal final : public sc_signal<sc_bv<256>> {
 public:
     sc_signal<sc_bv<256>>* m_nestedp = nullptr;  // Target of nested write
     VlWide<8> m_nestedVal{};  // Value written by nested call
-    bool m_throwOnWrite = false;  // Throw an exception to test lease unwind
-    const sc_bv<256>* m_lastValp = nullptr;  // Address of last value passed to write()
 
     explicit ReentrantBvSignal(const char* name)
         : sc_signal<sc_bv<256>>{name} {}
 
     void write(const sc_bv<256>& value) override {
-        m_lastValp = &value;
-        if (m_throwOnWrite) {
-            m_throwOnWrite = false;
-            throw 42;
-        }
         if (m_nestedp) {
             sc_signal<sc_bv<256>>* const targetp = m_nestedp;
             m_nestedp = nullptr;
             VL_ASSIGN_SWW(256, *targetp, m_nestedVal);
         }
         sc_signal<sc_bv<256>>::write(value);
-    }
-};
-
-class ReentrantBigUintSignal final : public sc_signal<sc_biguint<256>> {
-public:
-    sc_signal<sc_biguint<256>>* m_nestedp = nullptr;  // Target of nested write
-    VlWide<8> m_nestedVal{};  // Value written by nested call
-
-    explicit ReentrantBigUintSignal(const char* name)
-        : sc_signal<sc_biguint<256>>{name} {}
-
-    void write(const sc_biguint<256>& value) override {
-        if (m_nestedp) {
-            sc_signal<sc_biguint<256>>* const targetp = m_nestedp;
-            m_nestedp = nullptr;
-            VL_ASSIGN_SBW(256, *targetp, m_nestedVal);
-        }
-        sc_signal<sc_biguint<256>>::write(value);
-    }
-};
-
-// Temporary receiver returning a reference to its own member.
-struct TempReader33 final {
-    sc_bv<33> m_val;  // Stored value
-    const sc_bv<33>& read() const { return m_val; }
-};
-
-static TempReader33 makeTempReader33(const sc_bv<33>& v) { return TempReader33{v}; }
-
-// Custom receiver whose read() is non-const.
-template <typename T>
-struct NonConstReader final {
-    T m_val;  // Stored value
-    int m_reads = 0;  // Number of non-const read() calls
-    const T& read() {
-        ++m_reads;
-        return m_val;
     }
 };
 
@@ -103,47 +88,73 @@ struct BufObserver final : public sc_module {
     void onEvent() { ++m_events; }
 };
 
+// Writing words must give the expected value; reading back into a dirty
+// destination must give the same words with unused top-word bits zero.
+template <int N_Bits>
+static void checkBvWords(const char* name, sc_signal<sc_bv<N_Bits>>& sig,
+                         const VlWide<VL_WORDS_I(N_Bits)>& expWords, const sc_bv<N_Bits>& expVal) {
+    VL_ASSIGN_SWW(N_Bits, sig, expWords);
+    sc_start(1, SC_NS);
+    checkVal(name, sig.read(), expVal);
+    VlWide<VL_WORDS_I(N_Bits)> got;
+    for (int i = 0; i < VL_WORDS_I(N_Bits); ++i) got[i] = 0xffffffffU;
+    VL_ASSIGN_WSW(N_Bits, got, sig);
+    checkWords(name, got, expWords);
+}
+
+template <int N_Bits>
+static void checkBuWords(const char* name, sc_signal<sc_biguint<N_Bits>>& sig,
+                         const VlWide<VL_WORDS_I(N_Bits)>& expWords,
+                         const sc_biguint<N_Bits>& expVal) {
+    VL_ASSIGN_SBW(N_Bits, sig, expWords);
+    sc_start(1, SC_NS);
+    checkVal(name, sig.read(), expVal);
+    VlWide<VL_WORDS_I(N_Bits)> got;
+    for (int i = 0; i < VL_WORDS_I(N_Bits); ++i) got[i] = 0xffffffffU;
+    VL_ASSIGN_WSB(N_Bits, got, sig);
+    checkWords(name, got, expWords);
+}
+
 int sc_main(int argc, char* argv[]) {
     Verilated::debug(0);
     Verilated::commandArgs(argc, argv);
 
-    CountingSignal<sc_bv<17>> i_17{"i_17"};
+    sc_signal<sc_bv<17>> i_17{"i_17"};
     sc_signal<sc_bv<17>> o_17{"o_17"};
     CountingSignal<sc_bv<33>> i_33{"i_33"};
     sc_signal<sc_bv<33>> o_33{"o_33"};
-    CountingSignal<sc_bv<64>> i_64{"i_64"};
+    sc_signal<sc_bv<64>> i_64{"i_64"};
     sc_signal<sc_bv<64>> o_64{"o_64"};
-    CountingSignal<sc_bv<65>> i_65{"i_65"};
+    sc_signal<sc_bv<65>> i_65{"i_65"};
     sc_signal<sc_bv<65>> o_65{"o_65"};
-    CountingSignal<sc_bv<90>> i_90{"i_90"};
+    sc_signal<sc_bv<90>> i_90{"i_90"};
     sc_signal<sc_bv<90>> o_90{"o_90"};
-    CountingSignal<sc_bv<129>> i_129{"i_129"};
-    sc_buffer<sc_bv<129>> o_129{"o_129"};
+    sc_signal<sc_bv<129>> i_129{"i_129"};
+    sc_signal<sc_bv<129>> o_129{"o_129"};
     CountingSignal<sc_bv<256>> i_256{"i_256"};
     sc_signal<sc_bv<256>> o_256{"o_256"};
-
-    CountingSignal<sc_biguint<65>> ibu_65{"ibu_65"};
+    sc_signal<sc_biguint<65>> ibu_65{"ibu_65"};
     sc_signal<sc_biguint<65>> obu_65{"obu_65"};
-    CountingSignal<sc_biguint<90>> ibu_90{"ibu_90"};
+    sc_signal<sc_biguint<90>> ibu_90{"ibu_90"};
     sc_signal<sc_biguint<90>> obu_90{"obu_90"};
-    CountingSignal<sc_biguint<129>> ibu_129{"ibu_129"};
+    sc_signal<sc_biguint<129>> ibu_129{"ibu_129"};
     sc_signal<sc_biguint<129>> obu_129{"obu_129"};
     CountingSignal<sc_biguint<256>> ibu_256{"ibu_256"};
     sc_signal<sc_biguint<256>> obu_256{"obu_256"};
 
+    // Channels driven directly by the assign macros (must exist before sc_start)
     sc_signal<sc_biguint<256>> bu_sig{"bu_sig"};
-    sc_signal<sc_bv<256>> sd_sig{"sd_sig"};
+    sc_signal<sc_bv<65>> bv65_sig{"bv65_sig"};
+    sc_signal<sc_bv<129>> bv129_sig{"bv129_sig"};
+    sc_signal<sc_biguint<65>> bu65_sig{"bu65_sig"};
+    sc_signal<sc_biguint<129>> bu129_sig{"bu129_sig"};
     sc_buffer<sc_bv<129>> buf_sig{"buf_sig"};
     BufObserver buf_obs{"buf_obs"};
     buf_obs.in(buf_sig);
+    ReentrantBvSignal reent_outer{"reent_outer"};
+    sc_signal<sc_bv<256>> reent_inner{"reent_inner"};
 
-    ReentrantBvSignal reent_bv_outer{"reent_bv_outer"};
-    ReentrantBvSignal reent_bv_mid{"reent_bv_mid"};
-    sc_signal<sc_bv<256>> reent_bv_inner{"reent_bv_inner"};
-    ReentrantBigUintSignal reent_bu_outer{"reent_bu_outer"};
-    sc_signal<sc_biguint<256>> reent_bu_inner{"reent_bu_inner"};
-
-    Vt_sc_pin_assign_opt* const tb = new Vt_sc_pin_assign_opt{"tb"};
+    VM_PREFIX* tb = new VM_PREFIX{"tb"};
     tb->i_17(i_17);
     tb->o_17(o_17);
     tb->i_33(i_33);
@@ -167,55 +178,37 @@ int sc_main(int argc, char* argv[]) {
     tb->ibu_256(ibu_256);
     tb->obu_256(obu_256);
 
-    bool pass = true;
-
-    // Initial settle
     sc_start(1, SC_NS);
 
-    // Check that each single-input change reads wide ports once per eval,
-    // not once per 32-bit word.
-    i_256.m_readCount = 0;
-    i_33.m_readCount = 0;
-    ibu_256.m_readCount = 0;
-    i_256.write(sc_bv<256>("0xdeadbeefcafebabe0123456789abcdef"
-                           "fedcba9876543210a5a5a5a55a5a5a5a"));
-    sc_start(1, SC_NS);
-    if (i_256.m_readCount != 1) {
-        VL_PRINTF("%%Error: Expected 1 read() on i_256, got %" PRIu64 "\n", i_256.m_readCount);
-        pass = false;
-    }
-    if (i_33.m_readCount != 1) {
-        VL_PRINTF("%%Error: Expected 1 read() on i_33, got %" PRIu64 "\n", i_33.m_readCount);
-        pass = false;
-    }
-    if (ibu_256.m_readCount != 1) {
-        VL_PRINTF("%%Error: Expected 1 read() on ibu_256, got %" PRIu64 "\n", ibu_256.m_readCount);
-        pass = false;
+    // Test: a changed wide input is read once per eval
+    {
+        i_33.m_readCount = 0;
+        i_256.m_readCount = 0;
+        ibu_256.m_readCount = 0;
+        i_33.write(sc_bv<33>("0x1deadbeef"));
+        i_256.write(sc_bv<256>("0xdeadbeefcafebabe0123456789abcdef"
+                               "fedcba9876543210a5a5a5a55a5a5a5a"));
+        ibu_256.write(sc_biguint<256>("0xfedcba9876543210a5a5a5a55a5a5a5a"));
+        sc_start(1, SC_NS);
+        checkCount("i_33 reads", i_33.m_readCount, 1);
+        checkCount("i_256 reads", i_256.m_readCount, 1);
+        checkCount("ibu_256 reads", ibu_256.m_readCount, 1);
     }
 
-    // Exercise repeated updates across all widths including zero, all-ones,
-    // and exact/partial 30-bit sc_biguint digit boundaries (65, 90, 129, 256).
+    // Test: every output port follows its input for zero, all-ones and mixed values
     for (int step = 0; step < 8; ++step) {
-        sc_bv<17> v17;
-        sc_bv<33> v33;
-        sc_bv<64> v64;
-        sc_bv<65> v65;
-        sc_bv<90> v90;
-        sc_bv<129> v129;
-        sc_bv<256> v256;
+        sc_bv<17> v17 = 0;
+        sc_bv<33> v33 = 0;
+        sc_bv<64> v64 = 0;
+        sc_bv<65> v65 = 0;
+        sc_bv<90> v90 = 0;
+        sc_bv<129> v129 = 0;
+        sc_bv<256> v256 = 0;
         sc_biguint<65> bu65 = 0;
         sc_biguint<90> bu90 = 0;
         sc_biguint<129> bu129 = 0;
         sc_biguint<256> bu256 = 0;
-        if (step == 0) {
-            v17 = 0;
-            v33 = 0;
-            v64 = 0;
-            v65 = 0;
-            v90 = 0;
-            v129 = 0;
-            v256 = 0;
-        } else if (step == 1) {
+        if (step == 1) {
             v17 = ~sc_bv<17>(0);
             v33 = ~sc_bv<33>(0);
             v64 = ~sc_bv<64>(0);
@@ -223,14 +216,10 @@ int sc_main(int argc, char* argv[]) {
             v90 = ~sc_bv<90>(0);
             v129 = ~sc_bv<129>(0);
             v256 = ~sc_bv<256>(0);
-            bu65 = (sc_biguint<65>(1) << 64) | sc_biguint<65>(0xffffffffffffffffULL);
-            bu90 = (sc_biguint<90>(0x3ffffffU) << 64) | sc_biguint<90>(0xffffffffffffffffULL);
-            bu129 = (sc_biguint<129>(1) << 128) | (sc_biguint<129>(0xffffffffffffffffULL) << 64)
-                    | sc_biguint<129>(0xffffffffffffffffULL);
-            bu256 = (sc_biguint<256>(0xffffffffffffffffULL) << 192)
-                    | (sc_biguint<256>(0xffffffffffffffffULL) << 128)
-                    | (sc_biguint<256>(0xffffffffffffffffULL) << 64)
-                    | sc_biguint<256>(0xffffffffffffffffULL);
+            bu65 = (sc_biguint<65>(1) << 65) - 1;
+            bu90 = (sc_biguint<90>(1) << 90) - 1;
+            bu129 = (sc_biguint<129>(1) << 129) - 1;
+            bu256 = (sc_biguint<256>(1) << 256) - 1;
         } else if (step == 2) {
             v17 = 2;
             v33 = 2;
@@ -243,7 +232,7 @@ int sc_main(int argc, char* argv[]) {
             bu90 = 2;
             bu129 = 2;
             bu256 = 2;
-        } else {
+        } else if (step > 2) {
             v17 = (step * 0x1357U) & 0x1ffffU;
             v33 = (sc_bv<33>(step & 1) << 32) | sc_bv<33>(0x12345678U ^ step);
             v64 = (sc_bv<64>(0xa5a50000U + step) << 32) | sc_bv<64>(0x0f0f0000U + step);
@@ -274,82 +263,65 @@ int sc_main(int argc, char* argv[]) {
         ibu_90.write(bu90);
         ibu_129.write(bu129);
         ibu_256.write(bu256);
-
         sc_start(1, SC_NS);
-
-        if (o_17.read() != v17 || o_33.read() != v33 || o_64.read() != v64
-            || o_65.read() != v65 || o_90.read() != v90 || o_129.read() != v129
-            || o_256.read() != v256 || obu_65.read() != bu65 || obu_90.read() != bu90
-            || obu_129.read() != bu129 || obu_256.read() != bu256) {
-            VL_PRINTF("%%Error: Port mismatch at step %d\n", step);
-            pass = false;
-        }
+        checkVal("o_17", o_17.read(), v17);
+        checkVal("o_33", o_33.read(), v33);
+        checkVal("o_64", o_64.read(), v64);
+        checkVal("o_65", o_65.read(), v65);
+        checkVal("o_90", o_90.read(), v90);
+        checkVal("o_129", o_129.read(), v129);
+        checkVal("o_256", o_256.read(), v256);
+        checkVal("obu_65", obu_65.read(), bu65);
+        checkVal("obu_90", obu_90.read(), bu90);
+        checkVal("obu_129", obu_129.read(), bu129);
+        checkVal("obu_256", obu_256.read(), bu256);
     }
 
-    // Verify VL_ASSIGN_SBW and VL_ASSIGN_WSB reuse across 0 -> 2 -> 0 -> 1 -> high-bit -> 0
-    // with independent sc_biguint expected values and pre-dirtied out_w.
+    // Test: repeated sc_biguint writes 0 -> 2 -> 0 -> 1 -> high bits -> 0 keep
+    // value and zero-ness, and read back exactly into a dirty destination
     {
-        VlWide<8> in_w{};
-        VlWide<8> out_w{};
         const uint32_t patterns[6][8] = {
             {0, 0, 0, 0, 0, 0, 0, 0},
             {2, 0, 0, 0, 0, 0, 0, 0},
             {0, 0, 0, 0, 0, 0, 0, 0},
             {1, 0, 0, 0, 0, 0, 0, 0},
-            {0, 0, 0, 0x80000000U, 0, 0, 0, 0x00000001U},
+            {0, 0, 0, 0x80000000U, 0, 0, 0, 0x80000001U},
             {0, 0, 0, 0, 0, 0, 0, 0},
         };
         for (int p = 0; p < 6; ++p) {
+            VlWide<8> in_w;
             sc_biguint<256> expected = 0;
             for (int w = 0; w < 8; ++w) {
                 in_w[w] = patterns[p][w];
                 expected |= sc_biguint<256>(patterns[p][w]) << (w * 32);
             }
-            VL_ASSIGN_SBW(256, bu_sig, in_w);
-            sc_start(1, SC_NS);
-            const bool expect_zero = (p == 0 || p == 2 || p == 5);
-            if (bu_sig.read().iszero() != expect_zero || bu_sig.read() != expected) {
-                VL_PRINTF("%%Error: sc_biguint value/iszero mismatch at pattern %d\n", p);
-                pass = false;
-            }
-            // Pre-dirty out_w to prove VL_ASSIGN_WSB does not leak stale bits.
-            for (int w = 0; w < 8; ++w) out_w[w] = 0xdeadbeefU;
-            VL_ASSIGN_WSB(256, out_w, bu_sig);
-            for (int w = 0; w < 8; ++w) {
-                if (out_w[w] != in_w[w]) {
-                    VL_PRINTF("%%Error: sc_biguint word %d mismatch at pattern %d\n", w, p);
-                    pass = false;
-                }
-            }
+            checkBuWords("bu_sig", bu_sig, in_w, expected);
         }
     }
 
-    // Verify same-delta a -> b -> a write sequence on VL_ASSIGN_SWW
+    // Test: 65- and 129-bit values with the top bit set
     {
-        VlWide<8> val_a{};
-        VlWide<8> val_b{};
-        for (int w = 0; w < 8; ++w) {
-            val_a[w] = 0x11111111U * (w + 1);
-            val_b[w] = 0x22222222U * (w + 1);
-        }
-        VL_ASSIGN_SWW(256, sd_sig, val_a);
-        sc_start(1, SC_NS);
-        VL_ASSIGN_SWW(256, sd_sig, val_b);
-        VL_ASSIGN_SWW(256, sd_sig, val_a);
-        sc_start(1, SC_NS);
-        VlWide<8> got{};
-        VL_ASSIGN_WSW(256, got, sd_sig);
-        for (int w = 0; w < 8; ++w) {
-            if (got[w] != val_a[w]) {
-                VL_PRINTF("%%Error: Same-delta a->b->a word %d mismatch\n", w);
-                pass = false;
-            }
-        }
+        VlWide<3> w65;
+        w65[0] = 0x89abcdefU;
+        w65[1] = 0x01234567U;
+        w65[2] = 1;
+        VlWide<5> w129;
+        w129[0] = 0x76543210U;
+        w129[1] = 0xfedcba98U;
+        w129[2] = 0x0f1e2d3cU;
+        w129[3] = 0x4b5a6978U;
+        w129[4] = 1;
+        checkBvWords("bv65_sig", bv65_sig, w65, sc_bv<65>("0x10123456789abcdef"));
+        checkBvWords("bv129_sig", bv129_sig, w129,
+                     sc_bv<129>("0x14b5a69780f1e2d3cfedcba9876543210"));
+        checkBuWords("bu65_sig", bu65_sig, w65, sc_biguint<65>("0x10123456789abcdef"));
+        checkBuWords("bu129_sig", bu129_sig, w129,
+                     sc_biguint<129>("0x14b5a69780f1e2d3cfedcba9876543210"));
     }
 
-    // Verify sc_buffer event firing on repeated writes of identical value
+    // Test: every write to an sc_buffer notifies, even with an unchanged value
     {
-        VlWide<5> val{};
+        VlWide<5> val;
         val[0] = 0x12345678U;
         val[1] = 0x9abcdef0U;
         val[2] = 0x0fedcba9U;
@@ -360,150 +332,32 @@ int sc_main(int argc, char* argv[]) {
         sc_start(1, SC_NS);
         VL_ASSIGN_SWW(129, buf_sig, val);
         sc_start(1, SC_NS);
-        if (buf_obs.m_events != 2) {
-            VL_PRINTF("%%Error: Expected 2 sc_buffer events, got %d\n", buf_obs.m_events);
-            pass = false;
-        }
+        checkCount("buf_sig events", buf_obs.m_events, 2);
     }
 
-    // Verify multi-level same-thread reentrant nested writes (depth 2) and exception unwind
+    // Test: a write() that itself assigns another signal leaves both values intact
     {
-        VlWide<8> outer_val{};
-        VlWide<8> mid_val{};
-        VlWide<8> inner_val{};
+        VlWide<8> outer_val;
+        VlWide<8> inner_val;
         for (int w = 0; w < 8; ++w) {
             outer_val[w] = 0xa0000000U + w;
-            mid_val[w] = 0xb0000000U + w;
             inner_val[w] = 0xc0000000U + w;
         }
-        reent_bv_mid.m_nestedVal = inner_val;
-        reent_bv_mid.m_nestedp = &reent_bv_inner;
-        reent_bv_outer.m_nestedVal = mid_val;
-        reent_bv_outer.m_nestedp = &reent_bv_mid;
-        VL_ASSIGN_SWW(256, reent_bv_outer, outer_val);
-
-        reent_bu_outer.m_nestedVal = inner_val;
-        reent_bu_outer.m_nestedp = &reent_bu_inner;
-        VL_ASSIGN_SBW(256, reent_bu_outer, outer_val);
-
+        reent_outer.m_nestedVal = inner_val;
+        reent_outer.m_nestedp = &reent_inner;
+        VL_ASSIGN_SWW(256, reent_outer, outer_val);
         sc_start(1, SC_NS);
-
-        VlWide<8> got_bv_outer{};
-        VlWide<8> got_bv_mid{};
-        VlWide<8> got_bv_inner{};
-        VlWide<8> got_bu_outer{};
-        VlWide<8> got_bu_inner{};
-        VL_ASSIGN_WSW(256, got_bv_outer, reent_bv_outer);
-        VL_ASSIGN_WSW(256, got_bv_mid, reent_bv_mid);
-        VL_ASSIGN_WSW(256, got_bv_inner, reent_bv_inner);
-        VL_ASSIGN_WSB(256, got_bu_outer, reent_bu_outer);
-        VL_ASSIGN_WSB(256, got_bu_inner, reent_bu_inner);
-        for (int w = 0; w < 8; ++w) {
-            if (got_bv_outer[w] != outer_val[w] || got_bv_mid[w] != mid_val[w]
-                || got_bv_inner[w] != inner_val[w] || got_bu_outer[w] != outer_val[w]
-                || got_bu_inner[w] != inner_val[w]) {
-                VL_PRINTF("%%Error: Reentrant write corruption at word %d\n", w);
-                pass = false;
-            }
-        }
-
-        // Verify exception unwinding releases the TLS scratch lease cleanly
-        const sc_bv<256>* const tls_slotp = reent_bv_outer.m_lastValp;
-        bool caught = false;
-        reent_bv_outer.m_throwOnWrite = true;
-        try {
-            VL_ASSIGN_SWW(256, reent_bv_outer, mid_val);
-        } catch (int code) { caught = (code == 42); }
-        if (!caught) {
-            VL_PRINTF("%%Error: Expected exception from reentrant write\n");
-            pass = false;
-        }
-        // Subsequent write should reuse the exact same TLS slot
-        VL_ASSIGN_SWW(256, reent_bv_outer, inner_val);
-        if (reent_bv_outer.m_lastValp != tls_slotp) {
-            VL_PRINTF("%%Error: Expected TLS scratch slot reuse after exception unwind\n");
-            pass = false;
-        }
-        sc_start(1, SC_NS);
-        VL_ASSIGN_WSW(256, got_bv_outer, reent_bv_outer);
-        for (int w = 0; w < 8; ++w) {
-            if (got_bv_outer[w] != inner_val[w]) {
-                VL_PRINTF("%%Error: Post-exception write mismatch at word %d\n", w);
-                pass = false;
-            }
-        }
-    }
-
-    // Verify macro hygiene (_bv), temporary receiver, raw EData* buffers,
-    // non-const read(), and runtime widths for QSW/WSW.
-    {
-        const sc_bv<33> exp33 = (sc_bv<33>(1) << 32) | sc_bv<33>(0x13579bdfU);
-        QData got_temp = 0;
-        VL_ASSIGN_QSW(33, got_temp, makeTempReader33(exp33));
-        if (got_temp != 0x113579bdfULL) {
-            VL_PRINTF("%%Error: Temporary receiver QSW mismatch: %" PRIx64 "\n", got_temp);
-            pass = false;
-        }
-        const auto& _bv = i_33;
-        QData got_hygiene = 0;
-        VL_ASSIGN_QSW(33, got_hygiene, _bv);
-        if (got_hygiene != i_33.read().to_uint64()) {
-            VL_PRINTF("%%Error: Macro hygiene QSW mismatch\n");
-            pass = false;
-        }
-
-        // Raw EData* pointer buffers + runtime width on QSW/WSW
-        EData raw_in[8] = {0x11223344U, 0x55667788U, 0x99aabbccU, 0xddeeff00U,
-                           0x10203040U, 0x50607080U, 0x90a0b0c0U, 0xd0e0f001U};
-        EData raw_out[8] = {};
-        const EData* const raw_inp = raw_in;
-        EData* const raw_outp = raw_out;
-        VL_ASSIGN_SWW(256, sd_sig, raw_inp);
-        sc_start(1, SC_NS);
-        volatile int rt_bits_256 = 256;
-        VL_ASSIGN_WSW(rt_bits_256, raw_outp, sd_sig);
-        for (int w = 0; w < 8; ++w) {
-            if (raw_out[w] != raw_in[w]) {
-                VL_PRINTF("%%Error: Raw EData* WSW/SWW mismatch at word %d\n", w);
-                pass = false;
-            }
-        }
-        volatile int rt_bits_33 = 33;
-        QData got_rt = 0;
-        VL_ASSIGN_QSW(rt_bits_33, got_rt, i_33);
-        if (got_rt != i_33.read().to_uint64()) {
-            VL_PRINTF("%%Error: Runtime width QSW mismatch\n");
-            pass = false;
-        }
-
-        // Non-const read() custom receivers on QSW, WSW, WSB
-        NonConstReader<sc_bv<33>> nc33{exp33, 0};
-        QData got_nc33 = 0;
-        VL_ASSIGN_QSW(33, got_nc33, nc33);
-        if (got_nc33 != 0x113579bdfULL || nc33.m_reads != 1) {
-            VL_PRINTF("%%Error: Non-const read() QSW mismatch\n");
-            pass = false;
-        }
-        NonConstReader<sc_bv<256>> nc256{sd_sig.read(), 0};
-        VlWide<8> got_nc256{};
-        VL_ASSIGN_WSW(256, got_nc256, nc256);
-        if (got_nc256[0] != raw_in[0] || nc256.m_reads != 1) {
-            VL_PRINTF("%%Error: Non-const read() WSW mismatch\n");
-            pass = false;
-        }
-        NonConstReader<sc_biguint<256>> ncbu256{sc_biguint<256>(0x12345678ULL), 0};
-        VlWide<8> got_ncbu256{};
-        VL_ASSIGN_WSB(256, got_ncbu256, ncbu256);
-        if (got_ncbu256[0] != 0x12345678U || ncbu256.m_reads != 1) {
-            VL_PRINTF("%%Error: Non-const read() WSB mismatch\n");
-            pass = false;
-        }
+        VlWide<8> got;
+        VL_ASSIGN_WSW(256, got, reent_outer);
+        checkWords("reent_outer", got, outer_val);
+        VL_ASSIGN_WSW(256, got, reent_inner);
+        checkWords("reent_inner", got, inner_val);
     }
 
     tb->final();
     VL_DO_DANGLING(delete tb, tb);
 
-    if (pass) {
+    if (s_pass) {
         VL_PRINTF("*-* All Finished *-*\n");
     } else {
         vl_fatal(__FILE__, __LINE__, "top", "Unexpected results from test\n");

@@ -11,8 +11,7 @@ import vltest_bootstrap
 
 test.scenarios('vlt')
 
-test.compile(verilator_flags2=["--exe", "t/t_sc_pin_assign_opt.cpp", "--sc", "--pins-bv", "1"],
-             make_main=False)
+test.compile(verilator_flags2=["--sc --pins-bv 1 --exe", test.pli_filename], make_main=False)
 
 test.execute()
 
